@@ -176,8 +176,6 @@ function initControls() {
     // Swap
     document.getElementById('swap-btn').addEventListener('click', swapPoints);
 
-    // Input focus tracking removed — now using explicit pick mode
-
     // Sidebar toggle (mobile)
     document.getElementById('sidebar-toggle').addEventListener('click', () => {
         document.getElementById('sidebar').classList.toggle('collapsed');
@@ -325,14 +323,15 @@ function displayResults(data) {
     const route = safest;
     if (!route) { toast('לא נמצא מסלול', 'error'); return; }
 
-    // Draw shelters
-    displayShelters(shelters);
+    if (data.shelter_warning) {
+        toast(data.shelter_warning, data.shelter_source === 'none' ? 'error' : 'info');
+    }
 
     // Draw route coloured by shelter proximity
     clearRoute();
     drawColoredRoute(route, shelters, safe_radius);
 
-    // Re-display shelters on top
+    // Draw shelters on top of the route
     displayShelters(shelters);
 
     // Show info panel
@@ -357,7 +356,6 @@ function displayResults(data) {
 // ---------------------------------------------------------------------------
 // Draw routes
 // ---------------------------------------------------------------------------
-
 function drawColoredRoute(route, shelters, safeRadius) {
     const coords = route.geometry.coordinates;
     if (coords.length < 2) return;
@@ -442,8 +440,11 @@ function displayShelters(shelters) {
     S.circleLayer = circles;
 
     shelters.forEach(s => {
+        const sourceLabel = s.source === 'govmap' ? 'GovMap' :
+            s.source === 'openstreetmap' ? 'OpenStreetMap' : 'לא ידוע';
+        const name = escapeHtml(s.name || 'מקלט / ממ"ד');
         const marker = L.marker([s.lat, s.lon], { icon })
-            .bindPopup('<div class="shelter-popup"><h4>🛡️ מקלט / ממ"ד</h4></div>');
+            .bindPopup(`<div class="shelter-popup"><h4>🛡️ ${name}</h4><small>מקור: ${sourceLabel}</small></div>`);
         cluster.addLayer(marker);
     });
 
@@ -462,6 +463,8 @@ function showRouteInfo(route) {
     const barColor = s.score >= 70 ? '#22c55e' : s.score >= 40 ? '#f59e0b' : '#ef4444';
     const scoreLabel = s.score >= 70 ? 'בטוח' : s.score >= 40 ? 'בינוני' : 'פחות בטוח';
     const avgWalkDist = Math.round(s.avg_distance);
+    const shelterSource = S.routeData?.shelter_source === 'govmap' ? 'GovMap' :
+        S.routeData?.shelter_source === 'openstreetmap' ? 'OpenStreetMap (גיבוי)' : 'לא זמין';
 
     panel.innerHTML = `
         <h3>📊 מסלול</h3>
@@ -494,6 +497,9 @@ function showRouteInfo(route) {
         </div>
         <div style="font-size:.78rem;color:var(--clr-text2);margin-top:4px">
             מרחק ממוצע למקלט: ${formatDist(avgWalkDist)} · קטע ארוך ללא מקלט: ${formatDist(s.max_gap)}
+        </div>
+        <div style="font-size:.72rem;color:var(--clr-text2);margin-top:5px">
+            מקור נתוני מקלטים: ${shelterSource}
         </div>
         <button class="gmaps-btn" onclick="openInGoogleMaps()">🗺️ פתח ב-Google Maps</button>
     `;
@@ -575,5 +581,5 @@ function toast(msg, type = 'info') {
     el.className = `toast ${type}`;
     el.textContent = msg;
     document.getElementById('toast-container').appendChild(el);
-    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 300); }, 3500);
+    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 300); }, 5500);
 }
