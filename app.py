@@ -16,7 +16,8 @@ app = Flask(__name__)
 OSRM_URL = os.environ.get("OSRM_URL", "https://router.project-osrm.org")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org"
 GOVMAP_CATALOG_URL = "https://www.govmap.gov.il/api/layers-catalog"
-GOVMAP_SHELTER_LAYER = "417"  # bombshelters layer id
+GOVMAP_ORIGIN = "https://www.govmap.gov.il"
+GOVMAP_SHELTER_LAYER = os.environ.get("GOVMAP_SHELTER_LAYER", "BOMBSHELTERS")
 USER_AGENT = "MamadBaderech/1.0 (shelter-routing-app)"
 DEFAULT_SAFE_RADIUS = 300  # metres
 MAX_DETOUR_SECONDS = 600   # 10 minutes max extra for safe route
@@ -191,15 +192,22 @@ def _fetch_shelters_along(routes_raw):
             grid_cells.add(cell)
             query_points.append((px, py))
 
-    # Build a cache key from the snapped grid cells
-    key = "sh:" + ";".join(f"{c[0]},{c[1]}" for c in sorted(grid_cells))
+    # Build a cache key from the layer and snapped grid cells
+    key = f"sh:{GOVMAP_SHELTER_LAYER}:" + ";".join(
+        f"{c[0]},{c[1]}" for c in sorted(grid_cells)
+    )
     cached = _cget(key)
     if cached is not None:
         return cached
 
     shelters = []
     seen_ids = set()
-    headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        "Origin": GOVMAP_ORIGIN,
+        "Referer": f"{GOVMAP_ORIGIN}/",
+    }
 
     def _query_point(qx, qy):
         """Query GovMap for a single point; returns list of (oid, lon, lat)."""
@@ -210,22 +218,28 @@ def _fetch_shelters_along(routes_raw):
                     "point": [qx, qy],
                     "layers": [{"layerId": GOVMAP_SHELTER_LAYER}],
                     "tolerance": TOLERANCE,
+                    "calculateDistance": True,
+                    "language": "he",
                 },
                 headers=headers,
                 timeout=15,
             )
-            if r.status_code != 200:
-                return []
+            r.raise_for_status()
             results = []
             data = r.json().get("data", [])
             for group in data:
                 for ent in group.get("entities", []):
-                    oid = ent.get("objectId")
-                    cx, cy = ent.get("centroid", [0, 0])
+                    centroid = ent.get("centroid")
+                    if not isinstance(centroid, (list, tuple)) or len(centroid) < 2:
+                        continue
+                    cx, cy = centroid[:2]
                     lon, lat = _from_3857(cx, cy)
+                    oid = ent.get("objectId")
+                    if oid is None:
+                        oid = f"{cx:.3f},{cy:.3f}"
                     results.append((oid, lon, lat))
             return results
-        except Exception:
+        except (requests.RequestException, ValueError, TypeError):
             return []
 
     # Run queries in parallel (up to 10 threads)
