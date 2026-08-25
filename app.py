@@ -1,12 +1,12 @@
 import os
 import re
 import time
-import math
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import Flask, render_template, request, jsonify
 import requests
 from math import radians, cos, sin, asin, sqrt
+
+from shelters import fetch_shelters_along
 
 app = Flask(__name__)
 
@@ -15,9 +15,6 @@ app = Flask(__name__)
 # ---------------------------------------------------------------------------
 OSRM_URL = os.environ.get("OSRM_URL", "https://router.project-osrm.org")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org"
-GOVMAP_CATALOG_URL = "https://www.govmap.gov.il/api/layers-catalog"
-GOVMAP_ORIGIN = "https://www.govmap.gov.il"
-GOVMAP_SHELTER_LAYER = os.environ.get("GOVMAP_SHELTER_LAYER", "417")
 USER_AGENT = "MamadBaderech/1.0 (shelter-routing-app)"
 DEFAULT_SAFE_RADIUS = 300  # metres
 MAX_DETOUR_SECONDS = 600   # 10 minutes max extra for safe route
@@ -127,136 +124,6 @@ def _score_route(coords, shelters, safe_radius):
 
 
 # ---------------------------------------------------------------------------
-# Coordinate conversion helpers (WGS84 ↔ Web Mercator EPSG:3857)
-# ---------------------------------------------------------------------------
-def _to_3857(lon, lat):
-    """Convert WGS84 (lon, lat) to Web Mercator (x, y)."""
-    x = lon * 20037508.34 / 180
-    y = math.log(math.tan((90 + lat) * math.pi / 360)) / (math.pi / 180)
-    y = y * 20037508.34 / 180
-    return x, y
-
-
-def _from_3857(x, y):
-    """Convert Web Mercator (x, y) to WGS84 (lon, lat)."""
-    lon = x * 180 / 20037508.34
-    lat = math.atan(math.exp(y * math.pi / 20037508.34)) * 360 / math.pi - 90
-    return lon, lat
-
-
-# ---------------------------------------------------------------------------
-# Shelter fetching (GovMap API - Israeli official data)
-# ---------------------------------------------------------------------------
-def _fetch_shelters_along(routes_raw):
-    """Fetch shelters by sampling points along the actual route geometries.
-
-    Instead of gridding the full bounding box (which can generate 100+
-    requests for long routes), we sample a point every ~5 km along each
-    route alternative and query GovMap with a 5 km tolerance.
-    Typical route: 10-25 queries → finishes in a few seconds.
-    """
-    # Build unique query points by sampling all routes
-    SAMPLE_INTERVAL = 3000   # sample a point every 3 km (tighter coverage)
-    TOLERANCE = 5000         # GovMap search radius in metres
-    GRID_SNAP = 2500         # round to 2.5 km grid to deduplicate nearby points
-
-    grid_cells = set()       # (snapped_x, snapped_y)
-    query_points = []        # actual (x, y)
-
-    for rt in routes_raw:
-        coords = rt["geometry"]["coordinates"]
-        if not coords:
-            continue
-        accum = 0.0
-        prev = coords[0]
-        # Always include the first point
-        px, py = _to_3857(prev[0], prev[1])
-        cell = (round(px / GRID_SNAP), round(py / GRID_SNAP))
-        if cell not in grid_cells:
-            grid_cells.add(cell)
-            query_points.append((px, py))
-        for pt in coords[1:]:
-            accum += haversine(prev[0], prev[1], pt[0], pt[1])
-            if accum >= SAMPLE_INTERVAL:
-                px, py = _to_3857(pt[0], pt[1])
-                cell = (round(px / GRID_SNAP), round(py / GRID_SNAP))
-                if cell not in grid_cells:
-                    grid_cells.add(cell)
-                    query_points.append((px, py))
-                accum = 0.0
-            prev = pt
-        # Always include the last point
-        px, py = _to_3857(coords[-1][0], coords[-1][1])
-        cell = (round(px / GRID_SNAP), round(py / GRID_SNAP))
-        if cell not in grid_cells:
-            grid_cells.add(cell)
-            query_points.append((px, py))
-
-    # Build a cache key from the layer and snapped grid cells
-    key = f"sh:{GOVMAP_SHELTER_LAYER}:" + ";".join(
-        f"{c[0]},{c[1]}" for c in sorted(grid_cells)
-    )
-    cached = _cget(key)
-    if cached is not None:
-        return cached
-
-    shelters = []
-    seen_ids = set()
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
-        "Origin": GOVMAP_ORIGIN,
-        "Referer": f"{GOVMAP_ORIGIN}/",
-    }
-
-    def _query_point(qx, qy):
-        """Query GovMap for a single point; returns list of (oid, lon, lat)."""
-        try:
-            r = requests.post(
-                f"{GOVMAP_CATALOG_URL}/entitiesByPoint",
-                json={
-                    "point": [qx, qy],
-                    "layers": [{"layerId": GOVMAP_SHELTER_LAYER}],
-                    "tolerance": TOLERANCE,
-                    "calculateDistance": True,
-                    "language": "he",
-                },
-                headers=headers,
-                timeout=15,
-            )
-            r.raise_for_status()
-            results = []
-            data = r.json().get("data", [])
-            for group in data:
-                for ent in group.get("entities", []):
-                    centroid = ent.get("centroid")
-                    if not isinstance(centroid, (list, tuple)) or len(centroid) < 2:
-                        continue
-                    cx, cy = centroid[:2]
-                    lon, lat = _from_3857(cx, cy)
-                    oid = ent.get("objectId")
-                    if oid is None:
-                        oid = f"{cx:.3f},{cy:.3f}"
-                    results.append((oid, lon, lat))
-            return results
-        except (requests.RequestException, ValueError, TypeError):
-            return []
-
-    # Run queries in parallel (up to 10 threads)
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        futures = {pool.submit(_query_point, qx, qy): (qx, qy)
-                   for qx, qy in query_points}
-        for fut in as_completed(futures):
-            for oid, lon, lat in fut.result():
-                if oid not in seen_ids:
-                    seen_ids.add(oid)
-                    shelters.append({"lat": lat, "lon": lon})
-
-    _cset(key, shelters)
-    return shelters
-
-
-# ---------------------------------------------------------------------------
 # API endpoints
 # ---------------------------------------------------------------------------
 @app.route("/")
@@ -349,11 +216,13 @@ def shelters_endpoint():
     if (north - south) > 0.5 or (east - west) > 0.5:
         return jsonify({"error": "האזור גדול מדי"}), 400
 
-    # Build a synthetic single-segment "route" from the bbox diagonal
+    # Build a synthetic single-segment "route" from the bbox diagonal.
     fake_routes = [{"geometry": {"coordinates": [
         [west, south], [east, north]
     ]}}]
-    return jsonify(_fetch_shelters_along(fake_routes))
+    shelter_result = fetch_shelters_along(fake_routes, app.logger)
+    # Preserve the legacy endpoint shape (plain array) for existing callers.
+    return jsonify(shelter_result["shelters"])
 
 
 @app.route("/api/route", methods=["POST"])
@@ -370,7 +239,6 @@ def route_endpoint():
     except (KeyError, TypeError, ValueError):
         return jsonify({"error": "נקודות לא תקינות"}), 400
 
-    mode = data.get("mode", "fastest")
     # Safe radius sent directly from frontend (metres)
     safe_radius = max(100, min(1000, int(data.get("safe_radius", 350))))
 
@@ -381,8 +249,11 @@ def route_endpoint():
     if not routes_raw:
         return jsonify({"error": "לא נמצא מסלול"}), 404
 
-    # Fetch shelters by sampling along route geometries (fast)
-    shelters = _fetch_shelters_along(routes_raw)
+    # GovMap BOMBSHELTERS is queried through GovMap's spatial-analysis API
+    # when a domain-bound API token is configured. Otherwise the shelter
+    # client uses an explicitly-labelled OpenStreetMap civil-defense fallback.
+    shelter_result = fetch_shelters_along(routes_raw, app.logger)
+    shelters = shelter_result["shelters"]
 
     processed = []
     for rt in routes_raw:
@@ -440,6 +311,9 @@ def route_endpoint():
         "same_route": fastest_idx == safest_idx,
         "shelters": shelters,
         "safe_radius": safe_radius,
+        "shelter_source": shelter_result.get("source", "none"),
+        "shelter_warning": shelter_result.get("warning"),
+        "govmap_status": shelter_result.get("govmap_status"),
     }
 
     # Include one alternative if there's a route that's neither fastest nor safest
